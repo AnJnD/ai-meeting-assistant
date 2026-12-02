@@ -1,4 +1,4 @@
-# AI Meeting Assistant (v7.1)
+# AI Meeting Assistant (v7.2)
 
 Chrome extension hỗ trợ cuộc họp tiếng Nhật trên **Google Meet / Microsoft Teams / Zoom (web)**:
 ghi transcript realtime theo từng người nói, **ghi hình cuộc họp (Tab hoặc Màn hình)**, xem lại trong

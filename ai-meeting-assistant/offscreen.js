@@ -70,6 +70,7 @@ async function handle(msg) {
     case 'rec_stop':   return stop(msg.timeline || []);
     case 'rec_mark':   return mark(msg.note);
     case 'rec_switch': return switchSource(msg);
+    case 'rec_add_audio': return addAudio(msg);
     case 'rec_cancel_pick': if (pickCancel) pickCancel(); return {};
     case 'rec_mic_mute': {
       // Theo nút mic của cuộc họp: mute → không thu giọng mình vào bản ghi
@@ -94,6 +95,12 @@ function activeMsNow(r) {
   return r.activeMs + (r.status === 'recording' && r.resumedAt ? Date.now() - r.resumedAt : 0);
 }
 
+// Có tiếng CỦA NGUỒN (tab / âm thanh hệ thống / tab cuộc họp đang giữ) hay không.
+// Micro không tính: chỉ có micro thì vẫn thiếu tiếng của người khác.
+function hasSrcAudio(r) {
+  return !!(r.srcNode || r.held || r.extraNode);
+}
+
 function snapshot() {
   const r = rec;
   return {
@@ -111,9 +118,12 @@ function snapshot() {
     source:    r.meta.source,
     surface:   r.meta.surface,
     hasAudio:  r.meta.hasAudio,
+    srcAudio:  hasSrcAudio(r),
+    heldTabId: r.held ? r.held.tabId : null,
     liveAi:    !!r.live,
     names:     !!(r.live && r.live.frameTrack),
-    liveAiError: r.liveAiError || ''
+    liveAiError: r.liveAiError || '',
+    denoise:   !!r.denoiser
   };
 }
 
@@ -235,7 +245,7 @@ async function start({ source, streamId, opts, meta, ai }) {
   // document không tự hiện được hộp xin quyền). Lỗi micro không chặn việc ghi.
   let micStream = null, micError = '';
   if (opts.mic) {
-    const micAudio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    const micAudio = micConstraints(opts.denoise !== false);
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: opts.micId ? Object.assign({ deviceId: { exact: opts.micId } }, micAudio) : micAudio
@@ -260,11 +270,22 @@ async function start({ source, streamId, opts, meta, ai }) {
       : 'Bản ghi KHÔNG có âm thanh (nguồn không chia sẻ âm thanh và micro đang tắt).';
   }
 
-  const ctx = new AudioContext();
+  // 48 kHz: tần số RNNoise (lọc ồn micro) được huấn luyện; nguồn khác Chrome tự đổi tần số
+  let ctx;
+  try { ctx = new AudioContext({ sampleRate: 48000 }); } catch (_) { ctx = new AudioContext(); }
   try { if (ctx.state === 'suspended') await ctx.resume(); } catch (_) {}
 
   const mix = ctx.createMediaStreamDestination();
-  let srcNode = null, micSrc = null;
+  // Nguồn IM LẶNG luôn nối vào bộ trộn. MediaStreamDestination không có đầu vào
+  // nào thì KHÔNG phát ra khung tiếng nào → MediaRecorder (MP4 lẫn WebM) chờ
+  // tiếng mãi, không ghi gì, và bỏ luôn phần hình trước đó. Hậu quả: ghi màn
+  // hình không có âm thanh hệ thống + không micro, rồi đổi sang Tab → mất trắng
+  // toàn bộ phần trước lúc đổi. Có nguồn im lặng thì tiếng luôn chảy.
+  const silence = ctx.createConstantSource();
+  silence.offset.value = 0;
+  silence.connect(mix);
+  silence.start();
+  let srcNode = null, micSrc = null, denoiser = null;
   if (srcAudio.length) {
     srcNode = ctx.createMediaStreamSource(new MediaStream(srcAudio));
     if (source === 'tab') srcNode.connect(ctx.destination);   // phát lại để người dùng vẫn nghe cuộc họp
@@ -274,7 +295,7 @@ async function start({ source, streamId, opts, meta, ai }) {
     // micro → micGain → mix/aux. micGain = 0 khi người dùng tắt mic TRONG CUỘC HỌP
     // (content script báo qua 'rec_mic_mute') → bản ghi không thu tiếng lúc đang mute.
     const micGain = ctx.createGain();
-    ctx.createMediaStreamSource(micStream).connect(micGain);
+    denoiser = await wireMic(ctx, micStream, micGain, opts.denoise !== false);
     micSrc = micGain;
     micSrc.connect(mix);                                      // KHÔNG nối micro ra loa (tránh vọng tiếng)
   }
@@ -297,12 +318,12 @@ async function start({ source, streamId, opts, meta, ai }) {
 
   // Bản âm thanh mono 32kbps (~14 MB/giờ) cho AI chuyển giọng nói → chữ.
   // Ghi ở CẢ chế độ "Chỉ tiếng": file chính 96kbps quá nặng để gửi cho AI.
-  // Không có âm thanh nào thì bỏ — ghi im lặng chỉ tốn chỗ.
   let auxMr = null, auxStream = null, auxDest = null;
   {                       // luôn tạo (kể cả khi chưa có tiếng): đổi nguồn giữa chừng có thể có tiếng
     const aux = auxDest = ctx.createMediaStreamDestination();
     aux.channelCount = 1;
     aux.channelCountMode = 'explicit';
+    silence.connect(aux);                // như trên: giữ cho bản aux luôn có khung tiếng
     if (srcNode) srcNode.connect(aux);
     if (micSrc) micSrc.connect(aux);
     auxStream = aux.stream;
@@ -334,6 +355,7 @@ async function start({ source, streamId, opts, meta, ai }) {
     mode:       isVideo ? 'video' : 'audio',
     mic:        !!micStream,
     micLabel,
+    denoise:    !!denoiser,
     quality:    isVideo ? (RS.QUALITY[opts.quality] ? opts.quality : '1080p') : null,
     mimeType:   mainMr.mimeType || mainMime || (isVideo ? 'video/webm' : 'audio/webm'),
     auxMime:    auxMr ? (auxMr.mimeType || audMime || 'audio/webm') : '',
@@ -357,7 +379,8 @@ async function start({ source, streamId, opts, meta, ai }) {
     id, meta: recMeta, ctx, tabStream: srcStream, micStream,
     micGain: micSrc, micMuted: false,
     mix, auxDest, srcNode, pipe, switching: false, switches: [],
-    cfg: { isVideo, q, needFrames: wantNames && !isVideo },
+    cfg: { isVideo, q, needFrames: wantNames && !isVideo, denoise: opts.denoise !== false },
+    denoiser,
     status: 'recording',
     startedAt: now, resumedAt: now, activeMs: 0,
     pauses: [],
@@ -406,10 +429,12 @@ function watchSourceEnd(r, stream, source) {
     endedOnce = true;
     // Bấm "Dừng chia sẻ" của Chrome lúc đang ghi phần thuyết trình mà vẫn giữ
     // tab cuộc họp → quay lại ghi tab đó thay vì dừng cả bản ghi
-    if (r.held && !r.switching) {
+    // Tab cuộc họp chỉ được GẮN THÊM để lấy tiếng (ghi màn hình từ đầu) → không
+    // có gì để "quay lại": Dừng chia sẻ nghĩa là dừng ghi.
+    if (r.held && !r.held.attached && !r.switching) {
       r.switching = true;
       restoreHeld(r).then(
-        res => emit('switched', Object.assign({ recId: r.id, auto: true }, res)),
+        res => emit('switched', Object.assign({ recId: r.id, auto: true, srcAudio: hasSrcAudio(r) }, res)),
         ()  => emit('source_ended', { recId: r.id })
       ).finally(() => { r.switching = false; });
       return;
@@ -500,7 +525,7 @@ function switchSource(msg) {
   }
   r.switching = true;
   doSwitch(r, source, msg).then(
-    res => emit('switched', Object.assign({ recId: r.id }, res)),
+    res => emit('switched', Object.assign({ recId: r.id, srcAudio: hasSrcAudio(r) }, res)),
     err => emit('switch_failed', { recId: r.id, error: err.message || String(err), cancelled: !!err.cancelled })
   ).finally(() => { r.switching = false; });
   return { pending: true };
@@ -557,14 +582,23 @@ async function doSwitch(r, source, msg) {
   if (keepMeetingAudio) {
     // Giữ nguyên tab cuộc họp (hình không dùng, tiếng vẫn vào file)
     r.held = { stream: r.tabStream, node: r.srcNode, tabId: msg.fromTabId != null ? msg.fromTabId : null };
-    // Thêm tiếng của phần share chỉ khi đó là MỘT TAB khác (vd. video trên tab).
-    // Toàn màn hình/cửa sổ: tiếng hệ thống đã gồm tiếng Teams → ghép vào sẽ vọng đôi.
-    if (audio.length && surface === 'browser') r.extraNode = connectAudio(r, audio, false);
+    watchHeld(r, r.held);
+    if (audio.length && surface === 'browser') {
+      // Share MỘT TAB khác (vd. video trên tab): ghép thêm tiếng tab đó
+      r.extraNode = connectAudio(r, audio, false);
+    } else if (audio.length) {
+      // Màn hình có âm thanh hệ thống → dùng âm thanh hệ thống (nhạc, video… đang
+      // mở). Nó đã gồm tiếng cuộc họp (tab họp vẫn phát ra loa) → tạm gỡ tiếng tab
+      // họp khỏi file để không vọng đôi; quay lại tab thì nối lại.
+      unmixHeld(r, r.held);
+      r.extraNode = connectAudio(r, audio, false);
+    }
   } else {
     // Thay hẳn nguồn: gỡ tiếng cũ, dừng luồng cũ (và tab cuộc họp đang giữ, nếu có)
     if (r.extraNode) { try { r.extraNode.disconnect(); } catch (_) {} r.extraNode = null; }
     if (r.srcNode)   { try { r.srcNode.disconnect(); } catch (_) {} r.srcNode = null; }
     if (r.held) {
+      if (r.held.node && r.held.node !== r.srcNode) { try { r.held.node.disconnect(); } catch (_) {} }
       if (r.held.stream !== r.tabStream) r.held.stream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
       r.held = null;
     }
@@ -587,10 +621,13 @@ async function restoreHeld(r) {
   const h = r.held;
   if (!h) throw new Error('Không còn tab cuộc họp để quay lại.');
   const vt = h.stream.getVideoTracks()[0] || null;
+  const at = h.stream.getAudioTracks()[0] || null;
+  if (at && at.readyState === 'ended') throw new Error('Tab cuộc họp đã đóng — không quay lại được.');
   if (r.cfg.isVideo && (!vt || vt.readyState === 'ended' || !r.pipe.setSource(vt))) {
     throw new Error('Tab cuộc họp đã đóng — không quay lại được.');
   }
   if (r.extraNode) { try { r.extraNode.disconnect(); } catch (_) {} r.extraNode = null; }
+  remixHeld(r, h);
   const shared = r.tabStream;
   r.tabStream = h.stream;            // listener 'ended' cũ của tab này hoạt động lại
   r.srcNode   = h.node;
@@ -599,6 +636,170 @@ async function restoreHeld(r) {
   if (r.live && r.live.frameTrack) r.live.frameTrack = vt || r.live.frameTrack;
   noteSwitch(r, 'tab', 'browser');
   return { source: 'tab', surface: 'browser', warn: '', heldTabId: null, tabId: h.tabId };
+}
+
+// Tạm gỡ / nối lại tiếng tab họp đang giữ vào file (vẫn phát ra loa)
+function unmixHeld(r, h) {
+  if (!h || !h.node || h.unmixed) return;
+  try { h.node.disconnect(r.mix); } catch (_) {}
+  if (r.auxDest) { try { h.node.disconnect(r.auxDest); } catch (_) {} }
+  h.unmixed = true;
+}
+function remixHeld(r, h) {
+  if (!h || !h.node || !h.unmixed) return;
+  try { h.node.connect(r.mix); } catch (_) {}
+  if (r.auxDest) { try { h.node.connect(r.auxDest); } catch (_) {} }
+  h.unmixed = false;
+}
+
+// Tab cuộc họp đang GIỮ (chỉ lấy tiếng) bị đóng / ngừng → bỏ nó ra và báo
+// background (srcAudio có thể thành false → icon chấm cam, hiện khung thêm tiếng).
+function watchHeld(r, h) {
+  const tracks = h.stream.getAudioTracks();
+  const watch = tracks.length ? tracks : h.stream.getTracks();
+  let fired = false;
+  watch.forEach(t => t.addEventListener('ended', () => {
+    if (fired || rec !== r || r.stopping || r.held !== h) return;
+    fired = true;
+    if (h.node) { try { h.node.disconnect(); } catch (_) {} }
+    if (r.srcNode === h.node) r.srcNode = null;
+    h.stream.getTracks().forEach(tr => { try { tr.stop(); } catch (_) {} });
+    r.held = null;
+    emit('audio_changed', { recId: r.id, srcAudio: hasSrcAudio(r), heldTabId: null });
+  }));
+}
+
+// ── Lọc ồn micro bằng RNNoise (AI, chạy trên máy — không gửi đi đâu) ──
+// vendor/rnnoise: @sapphi-red/web-noise-suppressor 0.4.1 (MIT). Bật RNNoise thì
+// tắt bộ lọc ồn của Chrome (lọc hai lần dễ làm méo giọng); RNNoise không chạy
+// được → bật lại bộ lọc của Chrome, micro vẫn ghi bình thường.
+const RNNOISE_ID = '@sapphi-red/web-noise-suppressor/rnnoise';
+let rnnoiseWasm = null;
+const rnnoiseLoaded = new WeakMap();   // AudioContext → Promise nạp worklet
+
+function micConstraints(denoise) {
+  return { echoCancellation: true, noiseSuppression: !denoise, autoGainControl: true };
+}
+
+function wasmSimdOk() {
+  try {
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0,
+      10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+  } catch (_) { return false; }
+}
+
+async function makeDenoiser(ctx) {
+  try {
+    if (!ctx.audioWorklet || typeof AudioWorkletNode !== 'function') return null;
+    if (!rnnoiseWasm) {
+      const file = wasmSimdOk() ? 'vendor/rnnoise/rnnoise_simd.wasm' : 'vendor/rnnoise/rnnoise.wasm';
+      rnnoiseWasm = await (await fetch(chrome.runtime.getURL(file))).arrayBuffer();
+    }
+    // Mỗi AudioContext chỉ nạp worklet MỘT lần (nạp lại → lỗi "đã đăng ký")
+    if (!rnnoiseLoaded.has(ctx)) rnnoiseLoaded.set(ctx, ctx.audioWorklet.addModule(chrome.runtime.getURL('vendor/rnnoise/rnnoiseWorklet.js')));
+    await rnnoiseLoaded.get(ctx);
+    return new AudioWorkletNode(ctx, RNNOISE_ID, {
+      channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1],
+      processorOptions: { maxChannels: 1, wasmBinary: rnnoiseWasm }
+    });
+  } catch (e) {
+    console.warn('[rec] RNNoise không chạy được, dùng bộ lọc ồn của Chrome', e);
+    return null;
+  }
+}
+
+// micro → (RNNoise) → gain. Trả về node RNNoise (hoặc null nếu không dùng)
+async function wireMic(ctx, stream, gain, denoise) {
+  const src = ctx.createMediaStreamSource(stream);
+  const node = denoise ? await makeDenoiser(ctx) : null;
+  if (node) { src.connect(node); node.connect(gain); return node; }
+  src.connect(gain);
+  if (denoise) {
+    const t = stream.getAudioTracks()[0];
+    try { if (t) await t.applyConstraints({ noiseSuppression: true }); } catch (_) {}
+  }
+  return null;
+}
+
+// ── Thêm tiếng khi nguồn đang ghi KHÔNG có âm thanh ──
+// kind 'tab' : lấy tiếng (kèm hình, để quay lại ghi tab được) của tab cuộc họp
+//              và GIỮ tab đó như lúc đang thuyết trình (r.held). Hình vẫn là
+//              màn hình đang ghi. Bấm "Dừng chia sẻ" / "Quay lại tab" → về tab này.
+// kind 'mic' : bật micro giữa chừng.
+async function addAudio(msg) {
+  const r = rec;
+  if (!r || r.stopping) throw new Error('Không có bản ghi nào đang chạy.');
+  if (r.switching) throw new Error('Đang chuyển nguồn ghi, chờ một chút.');
+  if (msg.kind === 'mic') await addMic(r, msg.micId);
+  else await attachMeetingTab(r, msg.streamId, msg.tabId);
+  if (rec !== r) throw new Error('Bản ghi đã dừng.');
+  return snapshot();
+}
+
+async function attachMeetingTab(r, streamId, tabId) {
+  if (r.meta.source !== 'display') throw new Error('Đang ghi tab — tiếng của tab đã có sẵn.');
+  if (hasSrcAudio(r)) return;                       // đã có tiếng (tránh vọng đôi)
+  r.switching = true;
+  try {
+    const { isVideo, q, needFrames } = r.cfg;
+    const stream = await acquireSource('tab', streamId, isVideo, q, needFrames);
+    if (rec !== r || r.stopping || hasSrcAudio(r)) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    const audio = stream.getAudioTracks();
+    if (!audio.length) {
+      stream.getTracks().forEach(t => t.stop());
+      throw new Error('Tab này không có âm thanh.');
+    }
+    // tabCapture tắt tiếng tab trên máy → phát lại ra loa để vẫn nghe cuộc họp
+    r.held = { stream, node: connectAudio(r, audio, true), tabId: tabId != null ? tabId : null, attached: true };
+    watchHeld(r, r.held);
+    // Khi quay lại ghi tab này (restoreHeld) thì theo dõi tab đóng như bình thường
+    watchSourceEnd(r, stream, 'tab');
+  } finally {
+    r.switching = false;
+  }
+}
+
+async function addMic(r, micId) {
+  if (r.micStream) {                                // đã có micro → chỉ bỏ tắt tiếng
+    r.micMuted = false;
+    try { r.micGain.gain.value = 1; } catch (_) {}
+    return;
+  }
+  const micAudio = micConstraints(r.cfg.denoise);
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: micId ? Object.assign({ deviceId: { exact: micId } }, micAudio) : micAudio
+    });
+  } catch (e) {
+    if (micId) { try { stream = await navigator.mediaDevices.getUserMedia({ audio: micAudio }); } catch (_) {} }
+    if (!stream) throw new Error('Không bật được micro (' + (e.name || e.message) + ').');
+  }
+  // Đã dừng ghi, hoặc một lệnh bật micro khác đã xong trước → bỏ luồng thừa
+  if (rec !== r || r.stopping || r.micStream) { stream.getTracks().forEach(t => t.stop()); return; }
+  const gain = r.ctx.createGain();
+  const denoiser = await wireMic(r.ctx, stream, gain, r.cfg.denoise);
+  if (rec !== r || r.stopping || r.micStream) {
+    stream.getTracks().forEach(t => t.stop());
+    if (denoiser) { try { denoiser.port.postMessage('destroy'); denoiser.disconnect(); } catch (_) {} }
+    return;
+  }
+  r.denoiser = denoiser;
+  r.meta.denoise = !!denoiser;
+  gain.connect(r.mix);                               // không nối ra loa (tránh vọng tiếng)
+  if (r.auxDest) gain.connect(r.auxDest);
+  r.micStream = stream;
+  r.micGain   = gain;
+  r.micMuted  = false;
+  r.mic       = true;
+  try { r.micLabel = stream.getAudioTracks()[0].label || ''; } catch (_) {}
+  r.meta.mic = true;
+  r.meta.micLabel = r.micLabel;
+  if (!r.meta.hasAudio) r.meta.hasAudio = true;
+  DB.updateRec(r.id, { mic: true, micLabel: r.micLabel, hasAudio: true, denoise: !!denoiser }).catch(() => {});
 }
 
 function addWriter(mr, kind) {
@@ -697,6 +898,7 @@ function stop(timeline) {
     if (r.held) r.held.stream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
     if (r.pipe) r.pipe.close();
     if (r.micStream) r.micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+    if (r.denoiser) { try { r.denoiser.port.postMessage('destroy'); } catch (_) {} }
     try { await r.ctx.close(); } catch (_) {}
 
     const aligned = RS.alignTimeline(timeline, r.startedAt, r.pauses, r.activeMs, endedAt);

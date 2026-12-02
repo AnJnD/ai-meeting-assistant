@@ -35,7 +35,8 @@
       source, mode, mic: $('recMic').checked, quality: $('recQuality').value, liveAi: $('recLiveAi').checked,
       codec: $('recCodec').value === 'vp9' ? 'vp9' : 'h264',
       names: $('recNames').checked,
-      micId: $('recMicSel').value || ''
+      micId: $('recMicSel').value || '',
+      denoise: $('recDenoise').checked
     };
   }
 
@@ -95,6 +96,8 @@
     $('recQualityRow').style.display = o.mode === 'audio' ? 'none' : '';
     $('recCodecRow').style.display   = o.mode === 'audio' ? 'none' : '';
     $('recMicRow').style.display     = o.mic ? '' : 'none';
+    $('recDenoiseRow').style.display  = o.mic ? '' : 'none';
+    $('recDenoiseHint').style.display = o.mic ? '' : 'none';
     $('recDisplayHint').style.display = o.source === 'display' ? '' : 'none';
     $('recTargetRow').style.display   = o.source === 'display' ? 'none' : '';
     renderTarget();
@@ -110,6 +113,7 @@
       $('recMic').checked = p.mic !== false;
       $('recLiveAi').checked = !!p.liveAi;
       $('recNames').checked = !!p.names;
+      $('recDenoise').checked = p.denoise !== false;
       if (p.quality && RS.QUALITY[p.quality]) $('recQuality').value = p.quality;
       $('recCodec').value = p.codec === 'vp9' ? 'vp9' : 'h264';
       savedMicId = typeof p.micId === 'string' ? p.micId : '';
@@ -127,6 +131,7 @@
     r.addEventListener('change', () => { setLocalError(''); syncQualityRow(); savePrefs(); }));
   $('recMic').addEventListener('change', () => { syncQualityRow(); savePrefs(); });
   $('recMicSel').addEventListener('change', savePrefs);
+  $('recDenoise').addEventListener('change', savePrefs);
   $('recCodec').addEventListener('change', savePrefs);
   $('recLiveAi').addEventListener('change', () => { syncLiveAiHint(); savePrefs(); });
   $('recNames').addEventListener('change', () => { syncLiveAiHint(); savePrefs(); });
@@ -139,7 +144,7 @@
     parts.push(st.mode === 'audio' ? 'Chỉ tiếng' : ('Video ' + (RS.QUALITY[st.quality]?.label || '')));
     parts.push(!st.mic ? 'không micro'
       : st.micMuted ? 'micro: đang tắt theo cuộc họp'
-      : (st.micLabel ? 'micro: ' + shortMic(st.micLabel) : 'có micro'));
+      : (st.micLabel ? 'micro: ' + shortMic(st.micLabel) : 'có micro') + (st.denoise ? ' (lọc ồn AI)' : ''));
     if (st.bytes) parts.push(RS.fmtBytes(st.bytes));
     if (st.marks) parts.push(`${st.marks} mốc`);
     if (st.liveAi) parts.push(`AI đã chép ${st.aiLines || 0} câu` + (st.names ? ' · đọc tên từ màn hình' : '') + (st.aiRetrying ? ' (AI quá tải, đang chờ thử lại)' : ''));
@@ -162,12 +167,15 @@
     // Chỉ báo trên header (thấy được ở mọi tab của popup)
     const pill = $('recPill');
     pill.style.display = live ? '' : 'none';
-    pill.className = 'rec-pill' + (st.status === 'paused' ? ' paused' : st.status === 'saving' ? ' saving' : '');
+    pill.className = 'rec-pill' + (st.status === 'paused' ? ' paused' : st.status === 'saving' ? ' saving'
+      : noAudio(st) ? ' noaudio' : '');
     $('recPillText').textContent =
       st.status === 'saving'   ? 'Đang lưu' :
       st.status === 'starting' ? pillLabel(st) :
       (st.status === 'paused' ? 'II ' : '') + pillLabel(st) + ' ' + RS.fmtClock(elapsedOf(st));
-    $('recPill').title = 'Đang ghi ' + (st.source === 'display' ? 'màn hình' : 'tab') + ' — bấm để mở tab Record (đổi nguồn ghi ở đó)';
+    $('recPill').title = noAudio(st)
+      ? 'Đang ghi nhưng KHÔNG có âm thanh — bấm để mở tab Record và thêm tiếng'
+      : 'Đang ghi ' + (st.source === 'display' ? 'màn hình' : 'tab') + ' — bấm để mở tab Record (đổi nguồn ghi ở đó)';
 
     $('rec-idle').style.display = live ? 'none' : '';
     $('rec-live').style.display = live ? '' : 'none';
@@ -193,6 +201,11 @@
       const canControl = st.status === 'recording' || st.status === 'paused';
       $('recActions').style.display  = canControl ? '' : 'none';
       renderSwitch(st, canControl);
+      renderNoAudio(st, canControl);
+      // Có tiếng nguồn nhưng chưa có micro → nút bật micro riêng (khung "không có
+      // âm thanh" đã có nút này nên không lặp lại)
+      $('recNoMicRow').style.display = canControl && !st.mic && !noAudio(st) ? '' : 'none';
+      $('recLiveMicBtn').disabled = noAudioBusy;
       $('recMarkForm').style.display = canControl ? '' : 'none';
       $('recMarkInfo').style.display = canControl ? '' : 'none';
       if (canControl && !markInfoSticky) {
@@ -203,7 +216,8 @@
       $('recPauseBtn').style.display  = st.status === 'recording' ? '' : 'none';
       $('recResumeBtn').style.display = st.status === 'paused' ? '' : 'none';
       if (!$('recLiveError').dataset.sticky) {
-        $('recLiveError').textContent = [st.micError, st.liveAiError].filter(Boolean).join(' ');
+        // Khung "không có âm thanh" đã nói rõ → không lặp lại cảnh báo thiếu tiếng
+        $('recLiveError').textContent = [noAudio(st) ? '' : st.micError, st.liveAiError].filter(Boolean).join(' ');
       }
       $('recSavedNotice').style.display = 'none';
     } else {
@@ -234,6 +248,68 @@
     if (st.status === 'recording') ticker = setInterval(renderClockOnly, 1000);
   }
 
+  // ── Nguồn đang ghi KHÔNG có âm thanh → thêm tiếng ngay (không phải dừng ghi) ──
+  // srcAudio === false: màn hình/cửa sổ được chọn mà không chia sẻ âm thanh hệ
+  // thống, và không lấy được tiếng tab cuộc họp. Icon extension hiện chấm cam.
+  function noAudio(st) {
+    return !!st && (st.status === 'recording' || st.status === 'paused') && st.srcAudio === false;
+  }
+
+  let noAudioErr = '';
+  let noAudioBusy = false;
+  function renderNoAudio(st, canControl) {
+    const show = canControl && noAudio(st) && !st.switching;
+    $('recNoAudio').style.display = show ? '' : 'none';
+    if (!show) return;
+    $('recNoAudioText').textContent = st.mic
+      ? 'Màn hình đang ghi không có âm thanh hệ thống — chỉ có giọng bạn qua micro, KHÔNG có tiếng người khác. Thêm tiếng ngay, vẫn ghi tiếp cùng một video:'
+      : 'Màn hình đang ghi không có âm thanh hệ thống và micro đang tắt. Thêm tiếng ngay, vẫn ghi tiếp cùng một video:';
+    const tabOk = activeTab && canRecordUrl(activeTab.url);
+    $('recAddTabAudioBtn').style.display = tabOk ? '' : 'none';
+    $('recAddTabAudioSub').textContent = tabOk
+      ? RS.cleanTitle(activeTab.title) + ' — hình vẫn là màn hình đang ghi'
+      : '';
+    $('recAddMicBtn').style.display = st.mic ? 'none' : '';
+    ['recAddTabAudioBtn', 'recRepickBtn', 'recAddMicBtn'].forEach(id => { $(id).disabled = noAudioBusy; });
+    $('recNoAudioErr').textContent = noAudioErr;
+  }
+
+  async function noAudioAction(msg) {
+    if (noAudioBusy) return;
+    noAudioBusy = true;
+    noAudioErr = '';
+    render();
+    const res = await send(msg);
+    noAudioBusy = false;
+    if (!res.ok) {
+      noAudioErr = res.error || 'Không thêm được âm thanh.';
+      // Khung "không có âm thanh" đang ẩn (vd. bấm Bật micro ở dòng micro) → báo ở dòng lỗi chung
+      if ($('recNoAudio').style.display === 'none') {
+        $('recLiveError').textContent = noAudioErr;
+        $('recLiveError').dataset.sticky = '1';
+        setTimeout(() => { delete $('recLiveError').dataset.sticky; render(); }, 8000);
+      }
+      setTimeout(() => { noAudioErr = ''; render(); }, 8000);
+    }
+    render();
+  }
+
+  $('recAddTabAudioBtn').addEventListener('click', () =>
+    noAudioAction({ action: 'rec_add_audio', kind: 'tab', tabId: activeTab ? activeTab.id : null }));
+  // Chọn lại màn hình (lần này bật âm thanh hệ thống) — đổi nguồn display → display
+  $('recRepickBtn').addEventListener('click', () =>
+    noAudioAction({ action: 'rec_switch', source: 'display', tabId: activeTab ? activeTab.id : null }));
+  async function addMicNow() {
+    if (!(await micGranted())) {
+      // Offscreen không tự xin quyền được → xin một lần ở trang riêng (vẫn ghi tiếp)
+      chrome.tabs.create({ url: chrome.runtime.getURL('mic-permission.html') + '?during=1' + (activeTab ? '&tab=' + activeTab.id : '') });
+      return;
+    }
+    noAudioAction({ action: 'rec_add_audio', kind: 'mic', micId: $('recMicSel').value || '' });
+  }
+  $('recAddMicBtn').addEventListener('click', addMicNow);
+  $('recLiveMicBtn').addEventListener('click', addMicNow);
+
   // ── Đổi nguồn giữa chừng (Tab ⇄ Màn hình), vẫn ghi vào cùng một video ──
   let switchLocalErr = '';
   function switchTarget(st) {
@@ -259,7 +335,7 @@
     info.className = 'rec-switch-info' + (err ? ' err' : '');
     info.textContent = err ? err
       : sw && sw.source === 'display' ? 'Chọn trong hộp thoại của Chrome. Bấm Huỷ ở đó thì vẫn ghi tiếp nguồn cũ.'
-      : to === 'display' ? 'Đang thuyết trình? Chọn tab / cửa sổ bạn share. Tiếng cuộc họp vẫn lấy từ tab này, cùng một video.'
+      : to === 'display' ? 'Bật "Chia sẻ âm thanh hệ thống" để ghi cả nhạc/video đang mở. Không bật thì vẫn có tiếng cuộc họp. Cùng một video.'
       : held ? 'Hình: phần đang share · Tiếng: tab cuộc họp. Bấm "Dừng chia sẻ" của Chrome cũng tự quay lại.'
       : !tabOk ? 'Mở tab cuộc họp rồi bấm lại để chuyển về ghi tab.'
       : 'Vẫn ghi tiếp vào cùng một video, không tạo bản ghi mới.';
@@ -441,6 +517,8 @@
     chrome.storage.local.get(RS.REC_STATE_KEY, r => {
       state = r?.[RS.REC_STATE_KEY] || { status: 'idle' };
       render();
+      // Icon đang chấm cam (không có âm thanh) → mở thẳng tab Record để thêm tiếng
+      if (noAudio(state)) document.querySelector('.tab-btn[data-tab="record"]')?.click();
     });
   });
 

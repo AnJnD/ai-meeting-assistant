@@ -501,7 +501,7 @@ const iconBaseLoaded = (async () => {
 
 // Icon xanh + chấm tròn đỏ nhỏ ở góc dưới phải (badge của Chrome cỡ cố định,
 // quá to → tự vẽ chấm lên ảnh icon).
-async function makeDotIconData() {
+async function makeDotIconData(color = '#d93025') {
   const result = {};
   for (const size of [16, 32, 48, 128]) {
     try {
@@ -518,7 +518,7 @@ async function makeDotIconData() {
       ctx.fill();
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fillStyle = '#d93025';
+      ctx.fillStyle = color;
       ctx.fill();
       result[size] = ctx.getImageData(0, 0, size, size);
     } catch (_) {}
@@ -526,14 +526,16 @@ async function makeDotIconData() {
   return result;
 }
 
-let _dotIconCache = null;
-async function setTabIconDot(tabId) {
+// Chấm đỏ: đang ghi bình thường · chấm CAM: đang ghi nhưng KHÔNG có tiếng của nguồn
+const _dotIconCache = {};
+async function setTabIconDot(tabId, color = '#d93025') {
   const v = bumpIconVer(tabId);
-  if (!_dotIconCache) _dotIconCache = await makeDotIconData();
+  if (!_dotIconCache[color]) _dotIconCache[color] = await makeDotIconData(color);
+  const data = _dotIconCache[color];
   if (!iconVerIs(tabId, v)) return;
-  if (!Object.keys(_dotIconCache).length) return;
+  if (!Object.keys(data).length) return;
   try {
-    const opts = { imageData: _dotIconCache };
+    const opts = { imageData: data };
     if (tabId != null) opts.tabId = tabId;
     quiet(chrome.action.setIcon(opts));
   } catch (_) {}
@@ -695,9 +697,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
   if (request.action === 'rec_start' || request.action === 'rec_pause' ||
       request.action === 'rec_resume' || request.action === 'rec_stop' || request.action === 'rec_mark' ||
-      request.action === 'rec_end_session' || request.action === 'rec_switch') {
+      request.action === 'rec_end_session' || request.action === 'rec_switch' || request.action === 'rec_add_audio') {
     const run = request.action === 'rec_start'  ? recStart(request.tabId, request.opts || {})
               : request.action === 'rec_switch' ? recSwitch(request.source, request.tabId)
+              : request.action === 'rec_add_audio' ? recAddAudio(request.kind, request.tabId, request.micId)
               : request.action === 'rec_end_session' ? recEndSession()
               : request.action === 'rec_pause'  ? recPauseResume('rec_pause', request.by)
               : request.action === 'rec_resume' ? recPauseResume('rec_resume', request.by)
@@ -1094,9 +1097,13 @@ function setTabBadge(tabId, text, color, textColor = '#ffffff') {
   } catch (_) {}
 }
 
-function badgeFor(status) {
-  // Đang ghi: không dùng badge (cỡ cố định, quá to) → chấm đỏ nhỏ vẽ lên icon
-  if (status === 'recording') return ['', '', true];
+const DOT_RED    = '#d93025';
+const DOT_NOAUDIO = '#f29900';   // cam: đang ghi nhưng nguồn không có âm thanh
+
+function badgeFor(status, st) {
+  // Đang ghi: không dùng badge (cỡ cố định, quá to) → chấm nhỏ vẽ lên icon.
+  // Nguồn không có tiếng → chấm cam (bấm icon → tab Record để thêm tiếng).
+  if (status === 'recording') return ['', '', st && st.srcAudio === false ? DOT_NOAUDIO : DOT_RED];
   if (status === 'paused')    return ['II',  '#f9ab00', false];
   if (status === 'starting' || status === 'saving') return ['...', '#5f6368', false];
   return null;
@@ -1116,12 +1123,12 @@ function paintTarget(tabId, b, force) {
   if (!force && recPainted.get(key) === sig) return;
   recPainted.set(key, sig);
   setTabBadge(tabId, b[0], b[1] || undefined);
-  if (b[2]) setTabIconDot(tabId);
+  if (b[2]) setTabIconDot(tabId, b[2]);
   else setTabIconColor(tabId);
 }
 
 function paintRecBadge(st, extraTabId, force) {
-  const b = st && badgeFor(st.status);
+  const b = st && badgeFor(st.status, st);
   if (!b) return;
   if (st.source === 'display') {
     paintTarget(null, b, force);
@@ -1277,7 +1284,8 @@ function recOpts(opts, mode, quality) {
     mode, quality, mic: !!opts.mic, liveAi: !!opts.liveAi,
     names: !!(opts.liveAi && opts.names),
     codec: RS.CODECS[opts.codec] ? opts.codec : 'h264',
-    micId: opts.mic && typeof opts.micId === 'string' ? opts.micId : ''
+    micId: opts.mic && typeof opts.micId === 'string' ? opts.micId : '',
+    denoise: opts.denoise !== false          // lọc ồn micro bằng RNNoise (mặc định bật)
   };
 }
 
@@ -1341,7 +1349,7 @@ async function recStart(tabId, opts) {
       return Object.assign({}, prev, {
         status: 'recording', recId, meetingKey: RS.meetingKeyFromUrl(tab.url),
         startedAt: res.startedAt, activeMs: res.activeMs || 0, resumedAt: res.resumedAt,
-        bytes: 0, mic: !!res.mic, micLabel: res.micLabel || '', micError: res.micError || '', marks: 0,
+        bytes: 0, mic: !!res.mic, micLabel: res.micLabel || '', micError: res.micError || '', marks: 0, denoise: !!res.denoise,
         liveAi: !!res.liveAi, names: !!res.names, liveAiError: res.liveAiError || '', aiLines: 0
       });
     });
@@ -1558,6 +1566,50 @@ async function recSwitch(source, tabId) {
   return { pending: true };
 }
 
+// ── Thêm tiếng khi nguồn đang ghi không có âm thanh ──
+// kind 'tab': lấy tiếng của tab tabId (tab cuộc họp) — hình vẫn là màn hình.
+// kind 'mic': bật micro giữa chừng.
+// auto: gọi tự động ngay sau khi bắt đầu ghi màn hình → lỗi thì im lặng,
+// chấm cam trên icon vẫn báo cho người dùng.
+async function recAddAudio(kind, tabId, micId, auto) {
+  const cur = await getRecState();
+  if (cur.status !== 'recording' && cur.status !== 'paused') throw new Error('Không có bản ghi nào đang chạy.');
+  // Đã có tiếng (vd. lấy tự động vừa xong) → không lấy lần nữa
+  if (kind !== 'mic' && cur.srcAudio !== false) return { srcAudio: true, mic: !!cur.mic };
+  let msg, meetingTab = null;
+  if (kind === 'mic') {
+    msg = { action: 'rec_add_audio', kind: 'mic', micId: micId || '' };
+  } else {
+    if (tabId == null) throw new Error('Không thấy tab cuộc họp để lấy tiếng.');
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !/^https?:/i.test(tab.url || '')) throw new Error('Không lấy được tiếng của trang này. Mở tab cuộc họp rồi bấm lại.');
+    if (['meet', 'teams', 'zoom'].includes(RS.platformOf(tab.url || ''))) meetingTab = tab;
+    let streamId;
+    try {
+      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+    } catch (e) {
+      throw new Error(friendlyCaptureError(e.message));
+    }
+    msg = { action: 'rec_add_audio', kind: 'tab', streamId, tabId };
+  }
+  const res = await sendOffscreen(msg, 5).catch(e => ({ ok: false, error: e.message }));
+  if (!res || !res.ok) throw new Error((res && res.error) || 'Bộ ghi không phản hồi.');
+  await updateRecState(prev => REC_ACTIVE.includes(prev.status) && prev.recId === res.recId
+    ? Object.assign({}, prev, {
+        srcAudio: res.srcAudio !== false,
+        heldTabId: res.heldTabId != null ? res.heldTabId : null,
+        hasAudio: res.hasAudio !== false,
+        mic: !!res.mic, micLabel: res.micLabel || '', micMuted: !!res.micMuted, denoise: !!res.denoise,
+        micError: '', audioAdded: auto ? 'auto' : kind
+      },
+      // Lấy tiếng từ tab họp → lấy luôn CC của tab đó làm transcript (nếu chưa có)
+      meetingTab && prev.timelineTabId == null
+        ? { timelineTabId: meetingTab.id, meetingKey: prev.meetingKey || RS.meetingKeyFromUrl(meetingTab.url) }
+        : {})
+    : prev);
+  return { srcAudio: res.srcAudio !== false, mic: !!res.mic };
+}
+
 // ── Kết thúc phiên từ tab Control ──
 // Control là bảng điều khiển chính: bấm Kết thúc → đang ghi thì dừng & lưu vào
 // Thư viện, sau đó đưa tab Record về trạng thái ban đầu (ẩn thông báo "đã lưu").
@@ -1585,10 +1637,18 @@ function onRecEvent(ev) {
           status: 'recording', recId: ev.recId,
           startedAt: ev.startedAt, activeMs: ev.activeMs || 0, resumedAt: ev.resumedAt, bytes: 0,
           title: ev.title || prev.title, surface: ev.surface || '', hasAudio: ev.hasAudio !== false,
-          mic: !!ev.mic, micLabel: ev.micLabel || '', micError: ev.micError || '', marks: 0,
+          srcAudio: ev.srcAudio !== false, heldTabId: ev.heldTabId != null ? ev.heldTabId : null,
+          mic: !!ev.mic, micLabel: ev.micLabel || '', micError: ev.micError || '', marks: 0, denoise: !!ev.denoise,
           liveAi: !!ev.liveAi, names: !!ev.names, liveAiError: ev.liveAiError || '', aiLines: 0
         })
-      : prev);
+      : prev).then(st => {
+      // Màn hình được chọn KHÔNG có âm thanh hệ thống (quên tích / chọn Cửa sổ)
+      // → tự lấy tiếng của tab cuộc họp đang mở, như thể đã tích sẵn.
+      if (st && st.status === 'recording' && st.recId === ev.recId && st.source === 'display' &&
+          st.srcAudio === false && st.timelineTabId != null) {
+        recAddAudio('tab', st.timelineTabId, null, true).catch(() => {});
+      }
+    });
   } else if (ev.type === 'ai_progress') {
     updateRecState(prev => {
       if (REC_ACTIVE.includes(prev.status) && prev.recId === ev.recId) {
@@ -1626,11 +1686,18 @@ function onRecEvent(ev) {
         source: ev.source, surface: ev.surface || '',
         tabId: newTabId,
         heldTabId: ev.heldTabId != null ? ev.heldTabId : null,
+        srcAudio: ev.srcAudio !== false,
         // CC cho transcript: tab họp mới (nếu có), không thì giữ tab họp cũ
         timelineTabId: toTab && sw.meeting ? sw.tabId : prev.timelineTabId,
-        switching: null, switchError: '', micError: ev.warn || prev.micError || ''
+        // Nguồn mới đã có tiếng → bỏ cảnh báo "không có âm thanh" cũ
+        switching: null, switchError: '', micError: ev.warn || (ev.srcAudio !== false ? '' : prev.micError) || ''
       });
     });
+  } else if (ev.type === 'audio_changed') {
+    // Tab cuộc họp đang giữ tiếng bị đóng → có thể không còn tiếng (chấm cam)
+    updateRecState(prev => REC_ACTIVE.includes(prev.status) && prev.recId === ev.recId
+      ? Object.assign({}, prev, { srcAudio: ev.srcAudio !== false, heldTabId: ev.heldTabId != null ? ev.heldTabId : null })
+      : prev);
   } else if (ev.type === 'switch_failed') {
     updateRecState(prev => prev.recId === ev.recId
       ? Object.assign({}, prev, { switching: null, switchError: ev.cancelled ? '' : (ev.error || 'Không đổi được nguồn ghi.') })

@@ -20,7 +20,9 @@
   function done() {
     grantBtn.disabled = true;
     grantBtn.textContent = 'Đã cấp quyền';
-    show('ok', 'Đã cấp quyền micro. Quay lại tab cuộc họp, mở popup → <b>Record</b> → <b>Bắt đầu ghi</b>.');
+    show('ok', params.get('during')
+      ? 'Đã cấp quyền micro. Quay lại tab cuộc họp, mở popup → <b>Record</b> → bấm <b>Bật micro</b> (vẫn ghi tiếp, không cần dừng).'
+      : 'Đã cấp quyền micro. Quay lại tab cuộc họp, mở popup → <b>Record</b> → <b>Bắt đầu ghi</b>.');
     if (backTabId) backBtn.style.display = '';
   }
 

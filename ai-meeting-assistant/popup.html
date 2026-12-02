@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>AI Meeting Assistant</title>
+  <title>Meeting Notes</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -735,6 +735,25 @@
     }
     .rec-pill.paused { background: #f9ab00; }
     .rec-pill.saving { background: #5f6368; }
+    .rec-pill.noaudio { background: #f29900; }
+    /* Đang ghi nhưng nguồn không có âm thanh → khung cảnh báo + nút thêm tiếng */
+    .rec-noaudio {
+      border: 1px solid #f9ab00; background: #fef7e0; border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 10px;
+    }
+    .rec-noaudio-title { font-size: 12px; font-weight: 700; color: #b06000; display: flex; align-items: center; gap: 6px; }
+    .rec-noaudio-title svg { width: 14px; height: 14px; flex-shrink: 0; }
+    .rec-noaudio-text { font-size: 11px; color: #3c4043; margin: 4px 0 6px; line-height: 1.4; }
+    .rec-noaudio-btns { display: flex; flex-direction: column; gap: 5px; }
+    .rec-noaudio-btns button {
+      width: 100%; text-align: left; border: 1px solid #f9ab00; background: #fff; color: #202124;
+      border-radius: 6px; padding: 6px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .rec-noaudio-btns button:hover { background: #fef0cd; }
+    .rec-noaudio-btns button:disabled { opacity: .6; cursor: default; }
+    .rec-noaudio-btns small { display: block; font-weight: 400; color: #5f6368; font-size: 10.5px; margin-top: 1px; }
+    .rec-noaudio-err { font-size: 11px; color: #c5221f; margin-top: 5px; }
+    .rec-noaudio-err:empty { display: none; }
     .r-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
     .rec-pill .r-dot { background: #fff; animation: blink 1.4s infinite; }
     .rec-pill.paused .r-dot, .rec-pill.saving .r-dot { animation: none; }
@@ -882,7 +901,7 @@
         <line x1="5.5" y1="14" x2="10.5" y2="14"/>
       </svg>
     </div>
-    <span class="header-title">AI Meeting Assistant</span>
+    <span class="header-title">Meeting Notes</span>
     <span class="status-pill" id="statusPill">Chưa hoạt động</span>
     <!-- Transcript: một khối duy nhất = trạng thái + đồng hồ (xanh: đang chép · vàng: tạm dừng) -->
     <span class="rec-timer" id="recTimer" style="display:none"><span class="t-ico" id="recTimerIco"></span><span id="recTimerText">00:00</span></span>
@@ -1230,7 +1249,8 @@
         </div>
         <div class="rec-display-hint" id="recDisplayHint" style="display:none">
           Bấm <b>Bắt đầu ghi</b> → Chrome hỏi bạn chọn <b>Toàn màn hình</b>, <b>Cửa sổ</b> hoặc <b>Tab</b>.<br>
-          Ghi app họp cài trên máy (Teams, Zoom…) có tiếng: chọn <b>Toàn màn hình</b> và bật <b>Chia sẻ âm thanh hệ thống</b> (Windows). Chọn <b>Cửa sổ</b> thì không có tiếng hệ thống, chỉ có micro.
+          Muốn có tiếng: bật <b>Chia sẻ âm thanh hệ thống</b> trong hộp chọn (Chrome không cho bật sẵn).<br>
+          Quên bật cũng không sao — extension tự lấy tiếng cuộc họp. Icon <b style="color:#f29900">chấm cam</b> = chưa có tiếng.
         </div>
 
         <div class="rec-label">Chế độ ghi</div>
@@ -1262,6 +1282,11 @@
             <option value="">Mặc định của hệ thống</option>
           </select>
         </div>
+        <label class="rec-opt" id="recDenoiseRow">
+          <input type="checkbox" id="recDenoise" checked>
+          Lọc ồn micro bằng AI (RNNoise)
+        </label>
+        <div class="rec-opt-hint" id="recDenoiseHint">Lọc tiếng quạt, gõ phím, ồn xung quanh khỏi giọng bạn. Chạy ngay trên máy, không gửi đi đâu. Thấy giọng bị méo thì tắt.</div>
 
         <label class="rec-opt">
           <input type="checkbox" id="recLiveAi">
@@ -1315,6 +1340,11 @@
           </div>
           <div class="rec-live-title" id="recLiveTitle"></div>
           <div class="rec-live-meta" id="recLiveMeta"></div>
+          <!-- Đang ghi mà KHÔNG có micro → bật ngay, không phải dừng ghi -->
+          <div class="rec-other-tab" id="recNoMicRow" style="display:none">
+            <span>Chưa ghi giọng bạn (micro tắt).</span>
+            <button class="icon-btn blue" id="recLiveMicBtn" type="button">Bật micro</button>
+          </div>
           <div class="rec-other-tab" id="recOtherTab" style="display:none">
             <span>Bản ghi này thuộc một tab khác.</span>
             <button class="icon-btn blue" id="recGotoTabBtn">Chuyển tới tab</button>
@@ -1325,6 +1355,20 @@
           </div>
         </div>
         <div class="err-msg" id="recLiveError"></div>
+        <!-- Nguồn đang ghi không có âm thanh: thêm tiếng ngay, không phải dừng ghi -->
+        <div class="rec-noaudio" id="recNoAudio" style="display:none">
+          <div class="rec-noaudio-title">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5v3h2.5L8 12.5v-9L4.5 6.5z"/><path d="M11 6l3.5 4M14.5 6L11 10"/></svg>
+            Bản ghi đang KHÔNG có âm thanh
+          </div>
+          <div class="rec-noaudio-text" id="recNoAudioText"></div>
+          <div class="rec-noaudio-btns">
+            <button type="button" id="recAddTabAudioBtn">Lấy tiếng từ tab này<small id="recAddTabAudioSub"></small></button>
+            <button type="button" id="recRepickBtn">Chọn lại màn hình, có âm thanh hệ thống<small>Thu MỌI âm thanh trên máy, kể cả màn hình khác. Nhớ bật "Chia sẻ âm thanh hệ thống"</small></button>
+            <button type="button" id="recAddMicBtn">Bật micro<small>Chỉ ghi giọng bạn, không có tiếng người khác</small></button>
+          </div>
+          <div class="rec-noaudio-err" id="recNoAudioErr"></div>
+        </div>
         <form class="rec-mark-row" id="recMarkForm">
           <input id="recMarkNote" maxlength="200" placeholder="Ghi chú (tuỳ chọn)… vd: cần follow-up" autocomplete="off">
           <button type="submit" class="rec-mark-btn" id="recMarkBtn" title="Đánh dấu thời điểm này (phím tắt Alt+Shift+K)">

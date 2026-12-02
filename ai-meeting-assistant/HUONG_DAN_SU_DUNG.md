@@ -1,4 +1,4 @@
-# AI Meeting Assistant – Hướng dẫn sử dụng (v7.1)
+# AI Meeting Assistant – Hướng dẫn sử dụng (v7.2)
 
 ## Tool này là gì?
 

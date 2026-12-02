@@ -467,7 +467,7 @@
       rec.mode === 'audio' ? 'Chỉ tiếng'
         : rec.videoDropped ? 'Đã xoá video (giữ âm thanh)'
         : 'Video ' + (RS.QUALITY[rec.quality]?.label || '') + ' · ' + RS.fileExt(rec.mimeType).toUpperCase(),
-      rec.mic ? (rec.micLabel ? 'micro: ' + rec.micLabel : 'có micro') : 'không micro',
+      rec.mic ? (rec.micLabel ? 'micro: ' + rec.micLabel : 'có micro') + (rec.denoise ? ' · lọc ồn AI' : '') : 'không micro',
       RS.fmtBytes((rec.bytes || 0) + (rec.auxBytes || 0)),
       sourceLabel(rec)
     ];
